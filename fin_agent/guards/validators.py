@@ -23,7 +23,9 @@ from guardrails.validators import (  # noqa: E402
 
 # ---------------------------------------------------------------- numbers
 
-NUM_RE = re.compile(r"(-?\d[\d,]*\.?\d*)\s*(%|x\b|days?\b|ngày)?", re.I)
+# A number may use English separators (70,112.8) or Vietnamese ones (82,6 and 1.192.344,1),
+# so the raw token keeps every "," and "." and parse_number() decides which is the decimal mark.
+NUM_RE = re.compile(r"(-?\d(?:[\d.,]*\d)?)\s*(%|x\b|days?\b|ngày)?", re.I)
 
 # metrics where a higher value is better (others: lower is better)
 HIGHER_IS_BETTER = {
@@ -40,21 +42,48 @@ LOWER_IS_BETTER = {
 }
 
 
+def parse_number(raw: str) -> tuple[float, int] | None:
+    """(value, decimal places) of a number written with English or Vietnamese separators.
+
+    - Both "," and "." present: the last one is the decimal mark (70,112.8 and 1.192.344,1).
+    - Only ",": one comma followed by other than 3 digits is a decimal (82,6 and 0,75);
+      otherwise commas group thousands (18,300 and 1,234,567).
+    - Only ".": one dot is a decimal (17.7); several dots group thousands (1.192.344).
+    """
+    has_comma, has_dot = "," in raw, "." in raw
+    if has_comma and has_dot:
+        dec = "," if raw.rfind(",") > raw.rfind(".") else "."
+    elif has_comma:
+        parts = raw.split(",")
+        dec = "," if len(parts) == 2 and len(parts[1]) != 3 else None
+    elif has_dot:
+        dec = "." if raw.count(".") == 1 else None
+    else:
+        dec = None
+    sep = {",": ".", ".": ","}.get(dec)
+    clean = raw.replace(sep, "") if sep else raw.replace(",", "").replace(".", "")
+    if dec == ",":
+        clean = clean.replace(",", ".")
+    try:
+        value = float(clean)
+    except ValueError:
+        return None
+    return value, (len(clean.split(".")[1]) if "." in clean else 0)
+
+
 def numbers_in(text: str) -> list[tuple[float, str, float]]:
     """(value, kind, half_precision) for numbers worth checking: %, x, days, or decimals/thousands."""
     out = []
     for m in NUM_RE.finditer(text):
         raw, suffix = m.group(1), (m.group(2) or "").lower()
-        clean = raw.replace(",", "")
-        try:
-            v = float(clean)
-        except ValueError:
+        parsed = parse_number(raw)
+        if parsed is None:
             continue
-        if not suffix and ("." not in clean and "," not in raw):
+        v, decimals = parsed
+        if not suffix and "." not in raw and "," not in raw:
             continue  # bare integers: years, counts, list numbers
         if not suffix and 1900 <= v <= 2100:
             continue
-        decimals = len(clean.split(".")[1]) if "." in clean else 0
         kind = "pct" if suffix == "%" else "x" if suffix == "x" else "days" if suffix.startswith(("day", "ngày")) else "amount"
         out.append((v, kind, 0.5 * 10 ** (-decimals)))
     return out
